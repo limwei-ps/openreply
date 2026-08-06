@@ -3,6 +3,7 @@ import Resend from "next-auth/providers/resend";
 import { PrismaAdapter } from "@auth/prisma-adapter";
 import { prisma } from "@/lib/db/client";
 import { ensureWorkspaceForUser, getPrimaryWorkspace } from "@/lib/workspace";
+import { isLoginEmailAllowed } from "@/lib/utils/login-allowlist";
 
 type AdapterPrismaClient = Parameters<typeof PrismaAdapter>[0];
 
@@ -15,6 +16,14 @@ export const authConfig = {
     }),
   ],
   callbacks: {
+    // Gate magic-link sign-in to an owner allowlist. Returning false here stops
+    // the flow BEFORE the Resend provider sends its verification email, so an
+    // unauthenticated request for a non-allowlisted address never costs a paid
+    // send (denial-of-wallet / sender-reputation abuse). When LOGIN_ALLOWLIST is
+    // unset this returns true for everyone — upstream open-sign-in behaviour.
+    async signIn({ user }) {
+      return isLoginEmailAllowed(user?.email);
+    },
     async session({ session, user }) {
       if (session.user) {
         session.user.id = user.id;

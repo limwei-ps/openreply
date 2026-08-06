@@ -49,6 +49,11 @@ const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
 // normal keyword logic so a stalled capture can never black-hole a user's DMs.
 const EMAIL_CAPTURE_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 const EMAIL_CAPTURE_MAX_RETRIES = 3;
+// A CAPTURED lead can recover its undelivered link on later inbound DMs, but
+// only a bounded number of times — otherwise a captured-but-never-follows
+// sender could drive an unbounded stream of metered follow-status Graph calls +
+// follow-prompt DMs just by messaging repeatedly (denial-of-wallet).
+const EMAIL_CAPTURE_MAX_RECOVERIES = 3;
 
 // A lead still "actively owns" its capture flow while it is AWAITING_EMAIL,
 // under the retry cap, AND inside the TTL window. Past either bound it is
@@ -67,6 +72,25 @@ function isAwaitingLeadActive(lead: {
     lead.retryCount < EMAIL_CAPTURE_MAX_RETRIES &&
     Date.now() - lead.updatedAt.getTime() < EMAIL_CAPTURE_TTL_MS
   );
+}
+
+// A CAPTURED lead still "recovers" its undelivered link on a later inbound DM
+// only while fresh AND under the recovery cap. Past either bound it stops
+// intercepting (the message falls through to the normal keyword logic), so a
+// never-following lead can't drive unbounded Graph calls / DMs. The TTL is
+// anchored on `capturedAt` — which is set once and never changes — because each
+// recovery attempt bumps `updatedAt`; anchoring on updatedAt would let repeated
+// nudges keep resetting the window and defeat the bound.
+function isCapturedRecoverable(lead: {
+  state: string;
+  retryCount: number;
+  capturedAt: Date | null;
+  updatedAt: Date;
+}): boolean {
+  if (lead.state !== "CAPTURED") return false;
+  if (lead.retryCount >= EMAIL_CAPTURE_MAX_RECOVERIES) return false;
+  const anchor = lead.capturedAt ?? lead.updatedAt;
+  return Date.now() - anchor.getTime() < EMAIL_CAPTURE_TTL_MS;
 }
 
 function formatError(error: unknown): string {
@@ -1252,11 +1276,12 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     },
   });
 
-  // A lead only intercepts the message when it is either CAPTURED (recover the
-  // undelivered link) or a still-fresh AWAITING_EMAIL under the retry cap.
-  // A stale/exhausted AWAITING_EMAIL lead falls through so it can never
-  // black-hole the user's future DMs.
-  const isCaptured = lead?.state === "CAPTURED";
+  // A lead only intercepts the message when it is either a recoverable CAPTURED
+  // lead (recover the undelivered link, bounded by TTL + a recovery cap) or a
+  // still-fresh AWAITING_EMAIL under the retry cap. A stale/exhausted lead of
+  // either kind falls through so it can never black-hole the user's future DMs
+  // or drive unbounded metered sends.
+  const isCaptured = !!lead && isCapturedRecoverable(lead);
   const isActivelyAwaiting = !!lead && isAwaitingLeadActive(lead);
 
   if (lead && (isCaptured || isActivelyAwaiting)) {
@@ -1285,13 +1310,16 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     // matches processPostback, the comparable open-conversation path, which
     // also reserves plan usage only.
     const deliverUnlock = async (context: string) => {
+      // Reserve the workspace DM send FIRST, before the metered follow-status
+      // Graph call, so an over-the-limit lead never triggers a paid Graph
+      // request (denial-of-wallet). Over the plan limit: leave the lead
+      // CAPTURED so a later DM (or the follow-button tap) can still deliver it —
+      // don't strand the link.
+      const usage = await reserveWorkspaceDMSend(automation.workspaceId);
+      if (!usage.allowed) return;
       const followVerified = automation.requireFollow
         ? (await getUserFollowStatus(accessToken, senderId)) !== false
         : true;
-      const usage = await reserveWorkspaceDMSend(automation.workspaceId);
-      // Over the plan limit: leave the lead CAPTURED so a later DM (or the
-      // follow-button tap) can still deliver it — don't strand the link.
-      if (!usage.allowed) return;
       // runLeadUnlock is best-effort and swallows send failures, so there is no
       // reliable signal to release the reservation on; the single reserved send
       // stands for the unlock attempt (post-capture/follow-up notes stay
@@ -1322,6 +1350,15 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     // reserves its own workspace-DM quota, so billing stays correct. The only
     // artifact is a rare, harmless duplicate reveal message.
     if (isCaptured) {
+      // Count this recovery nudge before delivering (guarded on state so a
+      // concurrent DELIVERED flip isn't clobbered). Combined with the TTL in
+      // isCapturedRecoverable, this caps how many metered follow-status checks +
+      // follow-prompt DMs a captured-but-never-follows sender can trigger — once
+      // retryCount hits EMAIL_CAPTURE_MAX_RECOVERIES the lead stops intercepting.
+      await prisma.lead.updateMany({
+        where: { id: lead.id, state: "CAPTURED" },
+        data: { retryCount: { increment: 1 } },
+      });
       await deliverUnlock("email recovery");
       return;
     }
@@ -1375,10 +1412,13 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     }
 
     // Valid address: atomic capture transition. Losing the transition (0 rows)
-    // means another worker already captured this message — stop.
+    // means another worker already captured this message — stop. retryCount is
+    // reset here so it can be reused to bound post-capture recovery nudges (see
+    // isCapturedRecoverable) with a full budget, independent of any invalid-
+    // email retries spent while awaiting.
     const captured = await prisma.lead.updateMany({
       where: { id: lead.id, state: "AWAITING_EMAIL" },
-      data: { email, state: "CAPTURED", capturedAt: new Date() },
+      data: { email, state: "CAPTURED", capturedAt: new Date(), retryCount: 0 },
     });
     if (captured.count === 0) return;
 

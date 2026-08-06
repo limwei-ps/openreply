@@ -1432,6 +1432,85 @@ describe("DM Worker — in-DM email capture", () => {
     expect(mockPrisma.lead.updateMany).not.toHaveBeenCalled();
   });
 
+  // (d') Denial-of-wallet bound: a CAPTURED lead that never follows must stop
+  // driving metered follow-status checks + follow-prompt DMs once the recovery
+  // cap or the TTL is hit. Each recovery nudge is counted, and past the bound
+  // the lead stops intercepting and the message falls through to keyword logic.
+  it("counts each recovery nudge on a follow-gated CAPTURED lead", async () => {
+    mockPrisma.lead.findFirst.mockResolvedValue({
+      id: "lead_1",
+      state: "CAPTURED",
+      igUsername: "commenter_user",
+      retryCount: 0,
+      capturedAt: new Date(),
+      updatedAt: new Date(),
+      automation: {
+        ...captureAutomation,
+        requireFollow: true,
+        followPromptButtonLabel: "i'm following",
+      },
+    });
+    mockPrisma.lead.updateMany.mockResolvedValue({ count: 1 });
+    mockGetUserFollowStatus.mockResolvedValue(false); // never follows → no delivery
+
+    const processor = getProcessor();
+    await processor(createCaptureMessageJob({ messageText: "did it send yet?" }));
+
+    // The nudge is counted toward the recovery cap (guarded on CAPTURED).
+    expect(mockPrisma.lead.updateMany).toHaveBeenCalledWith({
+      where: { id: "lead_1", state: "CAPTURED" },
+      data: { retryCount: { increment: 1 } },
+    });
+    // Link withheld behind the follow button; the reveal is not delivered.
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalled();
+  });
+
+  it("abandons a CAPTURED lead past the recovery cap and falls through", async () => {
+    mockPrisma.lead.findFirst.mockResolvedValue({
+      id: "lead_1",
+      state: "CAPTURED",
+      igUsername: "commenter_user",
+      retryCount: 3, // at EMAIL_CAPTURE_MAX_RECOVERIES → no longer recoverable
+      capturedAt: new Date(),
+      updatedAt: new Date(),
+      automation: captureAutomation,
+    });
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, dmTriggerEnabled: true, requireFollow: false },
+    ]);
+
+    const processor = getProcessor();
+    await processor(createCaptureMessageJob({ messageText: "can I get the LINK?" }));
+
+    // Not recovered: no metered follow check, no capture-state transition; the
+    // message falls through to the normal keyword logic instead.
+    expect(mockGetUserFollowStatus).not.toHaveBeenCalled();
+    expect(mockPrisma.lead.updateMany).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.findMany).toHaveBeenCalled();
+  });
+
+  it("abandons a stale CAPTURED lead past the TTL (anchored on capturedAt) and falls through", async () => {
+    const staleCapture = new Date(Date.now() - 25 * 60 * 60 * 1000); // > 24h TTL
+    mockPrisma.lead.findFirst.mockResolvedValue({
+      id: "lead_1",
+      state: "CAPTURED",
+      igUsername: "commenter_user",
+      retryCount: 0,
+      capturedAt: staleCapture, // captured > 24h ago → past TTL
+      updatedAt: new Date(), // recent activity must NOT keep it recoverable
+      automation: captureAutomation,
+    });
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, dmTriggerEnabled: true, requireFollow: false },
+    ]);
+
+    const processor = getProcessor();
+    await processor(createCaptureMessageJob({ messageText: "can I get the LINK?" }));
+
+    expect(mockPrisma.lead.updateMany).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.findMany).toHaveBeenCalled();
+  });
+
   // (a) Follow-gated completion via the button tap: the followcheck postback for
   // a CAPTURED lead delivers the reveal + post-capture note and sets DELIVERED.
   it("finishes a follow-gated unlock on the followcheck tap", async () => {

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockPrisma } = vi.hoisted(() => ({
+const { mockPrisma, mockShouldRecordClick } = vi.hoisted(() => ({
   mockPrisma: {
     trackedLink: {
       findUnique: vi.fn(),
@@ -9,16 +9,23 @@ const { mockPrisma } = vi.hoisted(() => ({
       create: vi.fn(),
     },
   },
+  mockShouldRecordClick: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({
   prisma: mockPrisma,
 }));
 
+vi.mock("@/lib/tracking/click-throttle", () => ({
+  shouldRecordClick: mockShouldRecordClick,
+}));
+
 import { GET } from "../app/r/[slug]/route";
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Default: record the click (throttle open). Individual tests override.
+  mockShouldRecordClick.mockResolvedValue(true);
 });
 
 describe("tracked link redirect route", () => {
@@ -75,6 +82,30 @@ describe("tracked link redirect route", () => {
 
     expect(response.status).toBe(302);
     expect(response.headers.get("location")).toBe("https://manychat-alternative.com/");
+    expect(mockPrisma.linkClick.create).not.toHaveBeenCalled();
+  });
+
+  it("still redirects but does NOT log a click when the click is throttled", async () => {
+    mockPrisma.trackedLink.findUnique.mockResolvedValue({
+      id: "link_123",
+      workspaceId: "workspace_123",
+      automationId: "automation_123",
+      destinationUrl: "https://example.com/offer",
+      automation: { instagramAccountId: "instagram_account_123" },
+    });
+    // A flood from the same IP: the throttle says "already recorded".
+    mockShouldRecordClick.mockResolvedValue(false);
+
+    const response = await GET(
+      new Request("https://manychat-alternative.com/r/abc123", {
+        headers: { "x-forwarded-for": "203.0.113.10" },
+      }) as Parameters<typeof GET>[0],
+      { params: Promise.resolve({ slug: "abc123" }) }
+    );
+
+    // The user is still redirected — throttling only suppresses the DB write.
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("https://example.com/offer");
     expect(mockPrisma.linkClick.create).not.toHaveBeenCalled();
   });
 });
