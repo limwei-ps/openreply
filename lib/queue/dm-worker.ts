@@ -27,6 +27,8 @@ import {
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
+import { validateEmail } from "@/lib/utils/email-matcher";
+import { isUnlockAllowed } from "@/lib/utils/lead-unlock";
 import { reserveDMSlot } from "@/lib/utils/rate-limiter";
 import {
   releaseWorkspaceDMReservation,
@@ -186,6 +188,134 @@ async function sendRevealDirectMessage(
       throw buttonError;
     }
   }
+}
+
+// The extra automation fields the email-capture unlock needs on top of what
+// sendRevealDirectMessage already requires.
+type UnlockAutomation = RevealAutomation & {
+  id: string;
+  requireFollow: boolean;
+  postCaptureMessage: string | null;
+  followPromptMessage: string | null;
+  followPromptButtonLabel: string | null;
+};
+
+/**
+ * Finish an email-capture unlock delivery: flip the lead CAPTURED → DELIVERED
+ * and, once, send the optional post-capture note. The transition is a guarded
+ * `updateMany` keyed on the unique (automationId, igUserId) so concurrent
+ * workers / repeat button taps / BullMQ retries never mark it twice or send the
+ * post-capture note twice. Assumes the reveal itself has already been delivered
+ * by the caller. Returns true when THIS call is the one that delivered it.
+ */
+async function finishUnlockDelivery(
+  accessToken: string,
+  automation: {
+    id: string;
+    postCaptureMessage: string | null;
+    instagramAccount: { instagramId: string };
+  },
+  userId: string,
+  commenterName: string | null
+): Promise<boolean> {
+  const claimed = await prisma.lead.updateMany({
+    where: {
+      automationId: automation.id,
+      igUserId: userId,
+      state: "CAPTURED",
+    },
+    data: { state: "DELIVERED" },
+  });
+  if (claimed.count === 0) return false;
+
+  if (automation.postCaptureMessage?.trim()) {
+    try {
+      await sendDirectMessage(
+        accessToken,
+        automation.instagramAccount.instagramId,
+        userId,
+        renderMessageWithoutLink({
+          message: automation.postCaptureMessage,
+          commenterName,
+        })
+      );
+    } catch (error) {
+      console.log(
+        "[DM Worker] Failed to send post-capture message:",
+        formatError(error)
+      );
+    }
+  }
+  return true;
+}
+
+/**
+ * Run the unlock once a lead's email has been captured. Delivers the reveal
+ * (and marks DELIVERED) when the follow requirement is satisfied; otherwise
+ * sends the follow button so the tap can finish the unlock in processPostback.
+ *
+ * Secondary sends are best-effort: the user's 24-hour messaging window is open
+ * (they just DMed us their email), and a transient send failure must not fail
+ * the whole job — a retry would re-run the interception, and after CAPTURED it
+ * no longer finds an awaiting lead, so re-throwing would strand the delivery.
+ */
+async function runLeadUnlock(
+  accessToken: string,
+  automation: UnlockAutomation,
+  userId: string,
+  commenterName: string | null,
+  followVerified: boolean,
+  context: string
+): Promise<void> {
+  const allowed = isUnlockAllowed({
+    emailCaptured: true,
+    requireFollow: automation.requireFollow,
+    followVerified,
+  });
+
+  if (!allowed) {
+    // Follow required but not yet verified: send the follow button. Tapping it
+    // routes to processPostback's `followcheck:` handler, which finishes the
+    // unlock (finishUnlockDelivery) instead of the generic reveal.
+    try {
+      await sendDirectMessageWithButton(
+        accessToken,
+        automation.instagramAccount.instagramId,
+        userId,
+        renderMessageWithoutLink({
+          message:
+            automation.followPromptMessage ||
+            "almost there — follow me, then tap the button and i'll send your link",
+          commenterName,
+        }),
+        automation.followPromptButtonLabel || "i'm following",
+        `followcheck:${automation.id}`
+      );
+    } catch (error) {
+      console.log(
+        `[DM Worker] Failed to send follow prompt in ${context}:`,
+        formatError(error)
+      );
+    }
+    return;
+  }
+
+  try {
+    await sendRevealDirectMessage(
+      accessToken,
+      automation,
+      userId,
+      commenterName,
+      context
+    );
+  } catch (error) {
+    console.log(
+      `[DM Worker] Failed to deliver reveal in ${context}:`,
+      formatError(error)
+    );
+    return;
+  }
+  await finishUnlockDelivery(accessToken, automation, userId, commenterName);
 }
 
 async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
@@ -529,19 +659,65 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       Boolean(automation.openingDmMessage) &&
       Boolean(automation.openingDmButtonLabel);
 
+    // Email capture takes precedence over every other send branch: the comment's
+    // single allowed private reply becomes the email prompt, and the link/reveal
+    // is withheld until the commenter DMs their address back (see processMessage's
+    // interception + runLeadUnlock). The follow gate, if any, is re-applied at
+    // unlock time — after the email is in — not here.
+    const captureEmail =
+      automation.captureEmailEnabled && Boolean(automation.emailPromptMessage);
+
     // Follow-gating: the link is revealed only after a follow. When an opening
     // DM is enabled it comes FIRST, and its button routes into the follow check
     // (opening DM → follow gate → link). Without an opening DM, we check follow
     // status at comment time: confirmed followers get the link now, everyone
     // else gets the "follow me first" prompt (re-verified on tap).
     let sendFollowPrompt = false;
-    if (automation.requireFollow && !useOpeningDm) {
+    if (automation.requireFollow && !useOpeningDm && !captureEmail) {
       const alreadyFollows = await getUserFollowStatus(accessToken, commenterId);
       sendFollowPrompt = alreadyFollows !== true;
     }
 
     try {
-      if (useOpeningDm) {
+      if (captureEmail) {
+        // ── EMAIL CAPTURE (start) ──────────────────────────────────────────
+        // Send the prompt as the comment's one private reply and open a lead
+        // awaiting the address. The keyword link is NOT sent yet — it is
+        // delivered by runLeadUnlock once the commenter replies with a valid
+        // email (and, if required, follows).
+        const promptText = renderMessageWithoutLink({
+          message: automation.emailPromptMessage as string,
+          commenterName,
+        });
+        await sendPrivateReply(
+          accessToken,
+          automation.instagramAccount.instagramId,
+          commentId,
+          promptText
+        );
+        await prisma.lead.upsert({
+          where: {
+            automationId_igUserId: {
+              automationId: automation.id,
+              igUserId: commenterId,
+            },
+          },
+          create: {
+            workspaceId: automation.workspaceId,
+            automationId: automation.id,
+            instagramAccountId: automation.instagramAccountId,
+            igUserId: commenterId,
+            igUsername: commenterName,
+            state: "AWAITING_EMAIL",
+          },
+          // A re-comment from a lead already in flight (or already
+          // captured/delivered) must not reset their progress — only ensure the
+          // row exists. State only ever advances via the guarded transitions in
+          // processMessage / processPostback.
+          update: {},
+        });
+        // ── EMAIL CAPTURE (end) ────────────────────────────────────────────
+      } else if (useOpeningDm) {
         const openingText = renderMessageWithTracking({
           message: automation.openingDmMessage as string,
           commenterName,
@@ -802,6 +978,11 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       commenterName,
       "postback"
     );
+    // Email-capture unlock on follow: when this tap belongs to a lead that has
+    // already handed over their email, the reveal above IS their unlock
+    // delivery, so finish it (post-capture note + CAPTURED → DELIVERED). A
+    // guarded no-op for every non-capture tap, which finds no CAPTURED lead.
+    await finishUnlockDelivery(accessToken, automation, userId, commenterName);
     // Optional appreciation follow-up: once the link has been delivered, send a
     // short thank-you. It is scheduled as its own delayed job so it can go out
     // some minutes later (followUpDelayMinutes) rather than immediately. The
@@ -937,6 +1118,111 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
  */
 async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
+
+  // ── IN-DM EMAIL CAPTURE — interception (start) ──────────────────────────────
+  // Runs BEFORE the keyword gate and INDEPENDENT of dmTriggerEnabled. If this
+  // sender has a lead awaiting their email on any of this account's campaigns,
+  // this inbound message is their answer: validate it and advance the capture
+  // state machine, then stop. No awaiting lead ⇒ fall through to the normal
+  // keyword logic, unchanged.
+  const awaitingLead = await prisma.lead.findFirst({
+    where: {
+      igUserId: senderId,
+      state: "AWAITING_EMAIL",
+      instagramAccount: { instagramId: instagramAccountId },
+    },
+    orderBy: { updatedAt: "desc" },
+    include: {
+      automation: {
+        include: {
+          instagramAccount: true,
+          trackedLinks: {
+            select: { slug: true, label: true, destinationUrl: true },
+            orderBy: { createdAt: "asc" },
+          },
+        },
+      },
+    },
+  });
+
+  if (awaitingLead) {
+    const automation = awaitingLead.automation;
+    const commenterName = awaitingLead.igUsername ?? null;
+
+    // Campaign paused or token unusable since the prompt went out: leave the
+    // lead untouched rather than error, so it can resume if the campaign
+    // returns.
+    if (!automation.isActive || !automation.instagramAccount.accessToken) return;
+    let accessToken: string;
+    try {
+      accessToken = decryptToken(automation.instagramAccount.accessToken);
+    } catch {
+      return;
+    }
+
+    const email = validateEmail(messageText);
+
+    if (!email) {
+      // Invalid address: atomically bump the retry counter (guarded on state so
+      // a concurrent capture can't be clobbered), then re-prompt only while at
+      // or under the 2-retry cap. Best-effort send — never re-throw, or a
+      // BullMQ retry would re-increment the counter for the same message.
+      const bumped = await prisma.lead.updateMany({
+        where: { id: awaitingLead.id, state: "AWAITING_EMAIL" },
+        data: { retryCount: { increment: 1 } },
+      });
+      if (bumped.count === 0) return; // captured by another worker in between
+      const fresh = await prisma.lead.findUnique({
+        where: { id: awaitingLead.id },
+        select: { retryCount: true },
+      });
+      if ((fresh?.retryCount ?? 0) <= 2) {
+        try {
+          await sendDirectMessage(
+            accessToken,
+            automation.instagramAccount.instagramId,
+            senderId,
+            renderMessageWithoutLink({
+              message:
+                automation.emailInvalidMessage ||
+                "hmm, that doesn't look like an email — mind sending just the address again?",
+              commenterName,
+            })
+          );
+        } catch (error) {
+          console.log(
+            "[DM Worker] Failed to send email re-prompt:",
+            formatError(error)
+          );
+        }
+      }
+      return; // do NOT fall through to keyword logic
+    }
+
+    // Valid address: atomic capture transition. Losing the transition (0 rows)
+    // means another worker already captured this message — stop.
+    const captured = await prisma.lead.updateMany({
+      where: { id: awaitingLead.id, state: "AWAITING_EMAIL" },
+      data: { email, state: "CAPTURED", capturedAt: new Date() },
+    });
+    if (captured.count === 0) return;
+
+    // Follow part of the unlock, computed like the existing gate (fail-open:
+    // an unverifiable `null` status does not trap a real follower).
+    const followVerified = automation.requireFollow
+      ? (await getUserFollowStatus(accessToken, senderId)) !== false
+      : true;
+    await runLeadUnlock(
+      accessToken,
+      automation,
+      senderId,
+      commenterName,
+      followVerified,
+      "email capture"
+    );
+    return;
+  }
+  // ── IN-DM EMAIL CAPTURE — interception (end) ────────────────────────────────
 
   const automations = await prisma.automation.findMany({
     where: {

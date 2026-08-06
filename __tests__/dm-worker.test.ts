@@ -28,6 +28,12 @@ const {
       update: vi.fn(),
       create: vi.fn(),
     },
+    lead: {
+      findFirst: vi.fn(),
+      findUnique: vi.fn(),
+      upsert: vi.fn(),
+      updateMany: vi.fn(),
+    },
     instagramAccount: {
       findUnique: vi.fn(),
     },
@@ -225,6 +231,12 @@ beforeEach(() => {
   );
   mockPrisma.dmLog.upsert.mockResolvedValue({});
   mockPrisma.dmLog.update.mockResolvedValue({});
+  // Email-capture defaults: no lead in flight, and transitions are no-ops so
+  // the existing (non-capture) tests are untouched.
+  mockPrisma.lead.findFirst.mockResolvedValue(null);
+  mockPrisma.lead.findUnique.mockResolvedValue(null);
+  mockPrisma.lead.upsert.mockResolvedValue({});
+  mockPrisma.lead.updateMany.mockResolvedValue({ count: 0 });
   mockPrisma.instagramAccount.findUnique.mockResolvedValue({
     workspaceId: "workspace_123",
   });
@@ -1083,6 +1095,189 @@ describe("DM Worker — DM keyword trigger", () => {
       expect.objectContaining({
         create: expect.objectContaining({ status: "FAILED" }),
       })
+    );
+  });
+});
+
+describe("DM Worker — in-DM email capture", () => {
+  const captureAutomation = {
+    ...mockAutomation,
+    captureEmailEnabled: true,
+    emailPromptMessage: "drop your email {username} and i'll send it over",
+    emailInvalidMessage: "that's not an email — send just the address",
+    postCaptureMessage: null,
+    requireFollow: false,
+    trackedLinks: [],
+  };
+
+  function createCaptureMessageJob(data: Record<string, unknown> = {}) {
+    return {
+      name: "process-message",
+      data: {
+        instagramAccountId: "ig_456",
+        messageId: "mid_cap",
+        messageText: "me@example.com",
+        senderId: "commenter_999",
+        ...data,
+      },
+      id: "capture_job_001",
+      attemptsMade: 0,
+    };
+  }
+
+  it("starts capture: sends the prompt as the private reply and opens a lead", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([captureAutomation]);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    // The one private reply is the email prompt; the link is NOT delivered yet.
+    expect(mockSendPrivateReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "comment_555",
+      "drop your email commenter_user and i'll send it over"
+    );
+    expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
+    expect(mockPrisma.lead.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          automationId_igUserId: {
+            automationId: "auto_789",
+            igUserId: "commenter_999",
+          },
+        },
+        create: expect.objectContaining({
+          state: "AWAITING_EMAIL",
+          igUserId: "commenter_999",
+          igUsername: "commenter_user",
+        }),
+      })
+    );
+  });
+
+  it("captures a valid email reply and delivers the reveal (no follow required)", async () => {
+    mockPrisma.lead.findFirst.mockResolvedValue({
+      id: "lead_1",
+      igUsername: "commenter_user",
+      retryCount: 0,
+      automation: captureAutomation,
+    });
+    mockPrisma.lead.updateMany.mockResolvedValue({ count: 1 });
+
+    const processor = getProcessor();
+    await processor(createCaptureMessageJob({ messageText: "me@example.com" }));
+
+    // Atomic capture transition, guarded on the awaiting state.
+    expect(mockPrisma.lead.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "lead_1", state: "AWAITING_EMAIL" },
+        data: expect.objectContaining({
+          email: "me@example.com",
+          state: "CAPTURED",
+        }),
+      })
+    );
+    // Reveal delivered as a direct message (no tracked links → plain DM).
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      "Hey commenter_user! Here is the link: https://example.com"
+    );
+    // The interception never touches the keyword automations.
+    expect(mockPrisma.automation.findMany).not.toHaveBeenCalled();
+  });
+
+  it("sends the follow button on capture when a follow is still required", async () => {
+    mockPrisma.lead.findFirst.mockResolvedValue({
+      id: "lead_1",
+      igUsername: "commenter_user",
+      retryCount: 0,
+      automation: {
+        ...captureAutomation,
+        requireFollow: true,
+        followPromptButtonLabel: "i'm following",
+      },
+    });
+    mockPrisma.lead.updateMany.mockResolvedValue({ count: 1 });
+    mockGetUserFollowStatus.mockResolvedValue(false); // not following yet
+
+    const processor = getProcessor();
+    await processor(createCaptureMessageJob({ messageText: "me@example.com" }));
+
+    // Email captured, but the link is withheld behind a follow button.
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      expect.any(String),
+      "i'm following",
+      "followcheck:auto_789"
+    );
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+  });
+
+  it("re-prompts on an invalid email while under the retry cap", async () => {
+    mockPrisma.lead.findFirst.mockResolvedValue({
+      id: "lead_1",
+      igUsername: "commenter_user",
+      retryCount: 0,
+      automation: captureAutomation,
+    });
+    mockPrisma.lead.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.lead.findUnique.mockResolvedValue({ retryCount: 1 });
+
+    const processor = getProcessor();
+    await processor(
+      createCaptureMessageJob({ messageText: "not an email at all" })
+    );
+
+    expect(mockPrisma.lead.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { retryCount: { increment: 1 } } })
+    );
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      "that's not an email — send just the address"
+    );
+  });
+
+  it("stops re-prompting once the retry cap is exceeded", async () => {
+    mockPrisma.lead.findFirst.mockResolvedValue({
+      id: "lead_1",
+      igUsername: "commenter_user",
+      retryCount: 2,
+      automation: captureAutomation,
+    });
+    mockPrisma.lead.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.lead.findUnique.mockResolvedValue({ retryCount: 3 });
+
+    const processor = getProcessor();
+    await processor(
+      createCaptureMessageJob({ messageText: "still not an email" })
+    );
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+  });
+
+  it("falls through to keyword logic when the sender has no awaiting lead", async () => {
+    mockPrisma.lead.findFirst.mockResolvedValue(null);
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, dmTriggerEnabled: true, requireFollow: false },
+    ]);
+
+    const processor = getProcessor();
+    await processor(createCaptureMessageJob({ messageText: "can I get the LINK?" }));
+
+    // Normal keyword-trigger reply path runs unchanged.
+    expect(mockPrisma.automation.findMany).toHaveBeenCalled();
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      "Hey commenter_user! Here is the link: https://example.com"
     );
   });
 });
