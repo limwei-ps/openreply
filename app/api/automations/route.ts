@@ -40,6 +40,10 @@ const createAutomationSchema = z
     // Minutes to wait before the follow-up. Capped at 24h so it stays inside
     // Instagram's messaging window.
     followUpDelayMinutes: z.number().int().min(0).max(1440).optional().default(0),
+    captureEmailEnabled: z.boolean().optional().default(false),
+    emailPromptMessage: z.string().max(1000).optional().nullable(),
+    emailInvalidMessage: z.string().max(1000).optional().nullable(),
+    postCaptureMessage: z.string().max(1000).optional().nullable(),
     publicReplyEnabled: z.boolean().optional().default(false),
     publicReplyMessage: z.string().max(1000).optional().nullable(),
     publicReplyMessages: z
@@ -78,48 +82,63 @@ const createAutomationSchema = z
       (Boolean(d.openingDmMessage?.trim()) &&
         Boolean(d.openingDmButtonLabel?.trim())),
     { message: "Opening DM needs a message and a button label", path: ["openingDmMessage"] }
+  )
+  // Email capture needs a prompt message.
+  .refine(
+    (d) => !d.captureEmailEnabled || Boolean(d.emailPromptMessage?.trim()),
+    { message: "Email capture needs a prompt message", path: ["emailPromptMessage"] }
   );
 
-const updateAutomationSchema = z.object({
-  name: z.string().min(1).max(100).optional(),
-  goal: z.string().min(1).max(120).optional().nullable(),
-  postId: z.string().min(1).optional().nullable(),
-  postUrl: z.string().url().optional().nullable(),
-  pendingNextReel: z.boolean().optional(),
-  matchAnyPost: z.boolean().optional(),
-  keywords: z.array(z.string().min(1).max(50)).max(10).optional(),
-  matchAnyWord: z.boolean().optional(),
-  dmTriggerEnabled: z.boolean().optional(),
-  dmMessage: z.string().min(1).max(1000).optional(),
-  openingDmEnabled: z.boolean().optional(),
-  openingDmMessage: z.string().max(1000).optional().nullable(),
-  openingDmButtonLabel: z.string().max(64).optional().nullable(),
-  linkButtonLabel: z.string().max(20).optional().nullable(),
-  requireFollow: z.boolean().optional(),
-  followPromptMessage: z.string().max(1000).optional().nullable(),
-  followPromptButtonLabel: z.string().max(20).optional().nullable(),
-  followUpEnabled: z.boolean().optional(),
-  followUpMessage: z.string().max(1000).optional().nullable(),
-  followUpDelayMinutes: z.number().int().min(0).max(1440).optional(),
-  publicReplyEnabled: z.boolean().optional(),
-  publicReplyMessage: z.string().max(1000).optional().nullable(),
-  publicReplyMessages: z.array(z.string().max(1000)).max(10).optional(),
-  isActive: z.boolean().optional(),
-  wholeWordMatch: z.boolean().optional(),
-  reportShareEnabled: z.boolean().optional(),
-  // Empty string clears the tracked link; a URL updates/creates it; undefined
-  // leaves it unchanged.
-  trackedDestinationUrl: z
-    .union([z.string().url(), z.literal("")])
-    .optional()
-    .nullable(),
-  // Same semantics for the optional second tracked link / DM button.
-  secondaryDestinationUrl: z
-    .union([z.string().url(), z.literal("")])
-    .optional()
-    .nullable(),
-  secondaryButtonLabel: z.string().max(20).optional().nullable(),
-});
+const updateAutomationSchema = z
+  .object({
+    name: z.string().min(1).max(100).optional(),
+    goal: z.string().min(1).max(120).optional().nullable(),
+    postId: z.string().min(1).optional().nullable(),
+    postUrl: z.string().url().optional().nullable(),
+    pendingNextReel: z.boolean().optional(),
+    matchAnyPost: z.boolean().optional(),
+    keywords: z.array(z.string().min(1).max(50)).max(10).optional(),
+    matchAnyWord: z.boolean().optional(),
+    dmTriggerEnabled: z.boolean().optional(),
+    dmMessage: z.string().min(1).max(1000).optional(),
+    openingDmEnabled: z.boolean().optional(),
+    openingDmMessage: z.string().max(1000).optional().nullable(),
+    openingDmButtonLabel: z.string().max(64).optional().nullable(),
+    linkButtonLabel: z.string().max(20).optional().nullable(),
+    requireFollow: z.boolean().optional(),
+    followPromptMessage: z.string().max(1000).optional().nullable(),
+    followPromptButtonLabel: z.string().max(20).optional().nullable(),
+    followUpEnabled: z.boolean().optional(),
+    followUpMessage: z.string().max(1000).optional().nullable(),
+    followUpDelayMinutes: z.number().int().min(0).max(1440).optional(),
+    captureEmailEnabled: z.boolean().optional(),
+    emailPromptMessage: z.string().max(1000).optional().nullable(),
+    emailInvalidMessage: z.string().max(1000).optional().nullable(),
+    postCaptureMessage: z.string().max(1000).optional().nullable(),
+    publicReplyEnabled: z.boolean().optional(),
+    publicReplyMessage: z.string().max(1000).optional().nullable(),
+    publicReplyMessages: z.array(z.string().max(1000)).max(10).optional(),
+    isActive: z.boolean().optional(),
+    wholeWordMatch: z.boolean().optional(),
+    reportShareEnabled: z.boolean().optional(),
+    // Empty string clears the tracked link; a URL updates/creates it; undefined
+    // leaves it unchanged.
+    trackedDestinationUrl: z
+      .union([z.string().url(), z.literal("")])
+      .optional()
+      .nullable(),
+    // Same semantics for the optional second tracked link / DM button.
+    secondaryDestinationUrl: z
+      .union([z.string().url(), z.literal("")])
+      .optional()
+      .nullable(),
+    secondaryButtonLabel: z.string().max(20).optional().nullable(),
+  })
+  // Email capture needs a prompt message.
+  .refine(
+    (d) => !d.captureEmailEnabled || Boolean(d.emailPromptMessage?.trim()),
+    { message: "Email capture needs a prompt message", path: ["emailPromptMessage"] }
+  );
 
 export async function GET(request: NextRequest) {
   const workspaceId = await getCurrentWorkspaceId();
@@ -418,6 +437,16 @@ export async function POST(request: NextRequest) {
       followUpDelayMinutes: parsed.data.followUpEnabled
         ? parsed.data.followUpDelayMinutes
         : 0,
+      captureEmailEnabled: parsed.data.captureEmailEnabled,
+      emailPromptMessage: parsed.data.captureEmailEnabled
+        ? parsed.data.emailPromptMessage || null
+        : null,
+      emailInvalidMessage: parsed.data.captureEmailEnabled
+        ? parsed.data.emailInvalidMessage || null
+        : null,
+      postCaptureMessage: parsed.data.captureEmailEnabled
+        ? parsed.data.postCaptureMessage || null
+        : null,
       publicReplyEnabled: parsed.data.publicReplyEnabled,
       publicReplyMessages: parsed.data.publicReplyEnabled
         ? publicReplyList
@@ -517,6 +546,11 @@ export async function PATCH(request: NextRequest) {
   if (automationData.followUpEnabled === false) {
     automationData.followUpMessage = null;
     automationData.followUpDelayMinutes = 0;
+  }
+  if (automationData.captureEmailEnabled === false) {
+    automationData.emailPromptMessage = null;
+    automationData.emailInvalidMessage = null;
+    automationData.postCaptureMessage = null;
   }
   // Any-post / next-reel campaigns carry no specific post.
   if (automationData.matchAnyPost === true || automationData.pendingNextReel === true) {
