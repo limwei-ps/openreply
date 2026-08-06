@@ -79,6 +79,25 @@ describe("toCsv", () => {
     expect(toCsv([{ email: "foo@bar.com" }])).toBe("email\nfoo@bar.com");
   });
 
+  it("neutralizes formula-injection cells beginning with = + - or @", () => {
+    // A leading =/+/-/@ is prefixed with a single quote so spreadsheets show
+    // the value literally instead of evaluating it as a formula.
+    expect(toCsv([{ v: "=1+2" }])).toBe("v\n'=1+2");
+    expect(toCsv([{ v: "+1" }])).toBe("v\n'+1");
+    expect(toCsv([{ v: "-1" }])).toBe("v\n'-1");
+    expect(toCsv([{ v: "@SUM(A1)" }])).toBe("v\n'@SUM(A1)");
+  });
+
+  it("still RFC-4180 quotes a neutralized cell that also needs quoting", () => {
+    // The single-quote prefix happens before quoting, so an embedded comma
+    // still forces the field to be wrapped in double quotes.
+    expect(toCsv([{ v: "=HYPERLINK(1,2)" }])).toBe('v\n"\'=HYPERLINK(1,2)"');
+  });
+
+  it("leaves a safe leading character untouched", () => {
+    expect(toCsv([{ v: "hello@x.com" }])).toBe("v\nhello@x.com");
+  });
+
   it("renders null and undefined cells as empty fields", () => {
     expect(toCsv([{ a: null, b: undefined }])).toBe("a,b\n,");
   });

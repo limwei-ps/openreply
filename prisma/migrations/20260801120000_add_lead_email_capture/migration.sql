@@ -31,6 +31,9 @@ CREATE UNIQUE INDEX "Lead_automationId_igUserId_key" ON "Lead"("automationId", "
 -- CreateIndex
 CREATE INDEX "Lead_workspaceId_idx" ON "Lead"("workspaceId");
 
+-- CreateIndex
+CREATE INDEX "Lead_igUserId_state_idx" ON "Lead"("igUserId", "state");
+
 -- AddForeignKey
 ALTER TABLE "Lead" ADD CONSTRAINT "Lead_workspaceId_fkey" FOREIGN KEY ("workspaceId") REFERENCES "Workspace"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 

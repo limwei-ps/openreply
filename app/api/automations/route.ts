@@ -133,12 +133,13 @@ const updateAutomationSchema = z
       .optional()
       .nullable(),
     secondaryButtonLabel: z.string().max(20).optional().nullable(),
-  })
-  // Email capture needs a prompt message.
-  .refine(
-    (d) => !d.captureEmailEnabled || Boolean(d.emailPromptMessage?.trim()),
-    { message: "Email capture needs a prompt message", path: ["emailPromptMessage"] }
-  );
+  });
+// NOTE: no `captureEmailEnabled ⇒ emailPromptMessage` refine here (unlike
+// createAutomationSchema). PATCH is partial by convention — a body may toggle
+// `captureEmailEnabled` without resending the prompt, or update the prompt
+// alone. The worker already fails safe: it only enters the capture branch when
+// `Boolean(automation.emailPromptMessage)` is true, so a prompt-less capture
+// campaign simply behaves as if capture were off.
 
 export async function GET(request: NextRequest) {
   const workspaceId = await getCurrentWorkspaceId();

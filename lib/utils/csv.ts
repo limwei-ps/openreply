@@ -139,6 +139,16 @@ function formatCsvCell(value: unknown): string {
   return String(value);
 }
 
+// A leading =, +, -, or @ makes Excel / Google Sheets treat the cell as a
+// formula (CSV injection: a value like `=HYPERLINK(...)` or `@SUM(...)` would
+// execute on open). Neutralize by prefixing a single quote so the value is
+// shown literally. Done before quoting so any resulting comma/quote/newline is
+// still handled by the RFC 4180 escaping below.
+function neutralizeFormula(field: string): string {
+  return /^[=+\-@]/.test(field) ? `'${field}` : field;
+}
+
 function escapeCsvField(field: string): string {
-  return /["\n,]/.test(field) ? `"${field.replace(/"/g, '""')}"` : field;
+  const safe = neutralizeFormula(field);
+  return /["\n,]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }

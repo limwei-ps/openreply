@@ -287,6 +287,9 @@ model Lead {
 
   @@unique([automationId, igUserId])
   @@index([workspaceId])
+  // Hot path: processMessage looks up an in-flight lead by (igUserId, state)
+  // on every inbound DM before the keyword gate.
+  @@index([igUserId, state])
 }
 
 // Every comment the system has seen, from either the webhook or the polling

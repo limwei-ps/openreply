@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
-import { getCurrentWorkspaceId } from "@/lib/auth";
 import { prisma } from "@/lib/db/client";
 import { toCsv } from "@/lib/utils/csv";
+import {
+  canManageWorkspace,
+  getCurrentWorkspaceContext,
+} from "@/lib/workspace-access";
 
 export const dynamic = "force-dynamic";
 
@@ -18,17 +21,32 @@ const LEAD_EXPORT_COLUMNS = [
 ];
 
 export async function GET() {
-  const workspaceId = await getCurrentWorkspaceId();
-  if (!workspaceId) {
+  // The export returns PII (captured email addresses), so gate it on the same
+  // owner/admin role the automations mutations require — not just any signed-in
+  // member.
+  const context = await getCurrentWorkspaceContext();
+  if (!context) {
     return NextResponse.json(
       { success: false, error: "Unauthorized" },
       { status: 401 }
     );
   }
+  if (!canManageWorkspace(context.role)) {
+    return NextResponse.json(
+      { success: false, error: "Only owners and admins can export leads" },
+      { status: 403 }
+    );
+  }
 
+  const workspaceId = context.workspaceId;
+
+  // Only export real leads — rows that actually captured an email. Leads still
+  // in AWAITING_EMAIL have no address and would otherwise sort to the top
+  // (their capturedAt is null). Secondary sort on createdAt keeps the order
+  // stable when capturedAt ties or is equal.
   const leads = await prisma.lead.findMany({
-    where: { workspaceId },
-    orderBy: { capturedAt: "desc" },
+    where: { workspaceId, email: { not: null } },
+    orderBy: [{ capturedAt: "desc" }, { createdAt: "desc" }],
     include: {
       automation: { select: { keywords: true } },
     },
