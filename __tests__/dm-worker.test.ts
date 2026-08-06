@@ -32,6 +32,7 @@ const {
       findFirst: vi.fn(),
       findUnique: vi.fn(),
       upsert: vi.fn(),
+      update: vi.fn(),
       updateMany: vi.fn(),
     },
     instagramAccount: {
@@ -236,6 +237,7 @@ beforeEach(() => {
   mockPrisma.lead.findFirst.mockResolvedValue(null);
   mockPrisma.lead.findUnique.mockResolvedValue(null);
   mockPrisma.lead.upsert.mockResolvedValue({});
+  mockPrisma.lead.update.mockResolvedValue({});
   mockPrisma.lead.updateMany.mockResolvedValue({ count: 0 });
   mockPrisma.instagramAccount.findUnique.mockResolvedValue({
     workspaceId: "workspace_123",
@@ -1475,5 +1477,146 @@ describe("DM Worker — in-DM email capture", () => {
       },
       data: { state: "DELIVERED" },
     });
+  });
+
+  // ── Re-comment regression: preserve leads that already progressed ─────────
+  // A fresh comment must NOT blindly reset the lead. A CAPTURED/DELIVERED lead
+  // keeps its captured email + state (and gets a best-effort re-delivery); only
+  // a stale awaiting lead is re-opened; an active awaiting lead keeps progress.
+
+  // (f) Re-comment on a CAPTURED lead: NOT reset, NOT re-prompted, link re-sent.
+  it("re-comments on a CAPTURED lead: preserves it, no re-prompt, re-delivers the link", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([captureAutomation]);
+    mockPrisma.lead.findUnique.mockResolvedValue({
+      id: "lead_1",
+      state: "CAPTURED",
+      email: "me@example.com",
+      retryCount: 1,
+      capturedAt: new Date(),
+      igUsername: "commenter_user",
+      updatedAt: new Date(),
+    });
+    // runLeadUnlock → finishUnlockDelivery claims the CAPTURED → DELIVERED flip.
+    mockPrisma.lead.updateMany.mockResolvedValue({ count: 1 });
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    // The lead is never reset (no reopen upsert, no username-only update).
+    expect(mockPrisma.lead.upsert).not.toHaveBeenCalled();
+    expect(mockPrisma.lead.update).not.toHaveBeenCalled();
+    // The email prompt is NOT re-sent (no private reply at all on this path).
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    // The link is best-effort re-delivered as the reveal DM (idempotent).
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      "Hey commenter_user! Here is the link: https://example.com"
+    );
+  });
+
+  // (g) Re-comment on a DELIVERED lead: also NOT reset.
+  it("re-comments on a DELIVERED lead: not reset, no re-prompt", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([captureAutomation]);
+    mockPrisma.lead.findUnique.mockResolvedValue({
+      id: "lead_1",
+      state: "DELIVERED",
+      email: "me@example.com",
+      retryCount: 0,
+      capturedAt: new Date(),
+      igUsername: "commenter_user",
+      updatedAt: new Date(),
+    });
+    // Already DELIVERED: finishUnlockDelivery finds no CAPTURED row → 0 rows.
+    mockPrisma.lead.updateMany.mockResolvedValue({ count: 0 });
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    // Never wiped back to AWAITING_EMAIL.
+    expect(mockPrisma.lead.upsert).not.toHaveBeenCalled();
+    expect(mockPrisma.lead.update).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    // Best-effort re-delivery still fires.
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      "Hey commenter_user! Here is the link: https://example.com"
+    );
+  });
+
+  // (h) Re-comment on a STALE AWAITING_EMAIL (retry cap): re-open capture.
+  it("re-comments on a stale AWAITING_EMAIL lead (retry cap): resets and re-prompts", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([captureAutomation]);
+    mockPrisma.lead.findUnique.mockResolvedValue({
+      id: "lead_1",
+      state: "AWAITING_EMAIL",
+      email: null,
+      retryCount: 3, // at the cap → stale, no longer actively awaiting
+      capturedAt: null,
+      igUsername: "commenter_user",
+      updatedAt: new Date(),
+    });
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    // Reset to a fresh AWAITING_EMAIL via the reopen upsert.
+    expect(mockPrisma.lead.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({
+          state: "AWAITING_EMAIL",
+          retryCount: 0,
+          email: null,
+          capturedAt: null,
+        }),
+      })
+    );
+    // The email prompt is re-sent as the comment's private reply.
+    expect(mockSendPrivateReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "comment_555",
+      "drop your email commenter_user and i'll send it over"
+    );
+  });
+
+  // (i) Re-comment on an ACTIVE AWAITING_EMAIL: keep progress, re-prompt only.
+  it("re-comments on an active AWAITING_EMAIL lead: keeps retryCount, re-prompts", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([captureAutomation]);
+    mockPrisma.lead.findUnique.mockResolvedValue({
+      id: "lead_1",
+      state: "AWAITING_EMAIL",
+      email: null,
+      retryCount: 2, // under the cap and fresh → still actively awaiting
+      capturedAt: null,
+      igUsername: "commenter_user",
+      updatedAt: new Date(),
+    });
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    // Progress preserved: no reset upsert.
+    expect(mockPrisma.lead.upsert).not.toHaveBeenCalled();
+    // Only the username is refreshed — retryCount/email/capturedAt untouched.
+    expect(mockPrisma.lead.update).toHaveBeenCalledWith({
+      where: {
+        automationId_igUserId: {
+          automationId: "auto_789",
+          igUserId: "commenter_999",
+        },
+      },
+      data: { igUsername: "commenter_user" },
+    });
+    // They re-triggered → the prompt is re-sent.
+    expect(mockSendPrivateReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "comment_555",
+      "drop your email commenter_user and i'll send it over"
+    );
   });
 });

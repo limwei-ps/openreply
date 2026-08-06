@@ -50,6 +50,25 @@ const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
 const EMAIL_CAPTURE_TTL_MS = 24 * 60 * 60 * 1000; // 24h
 const EMAIL_CAPTURE_MAX_RETRIES = 3;
 
+// A lead still "actively owns" its capture flow while it is AWAITING_EMAIL,
+// under the retry cap, AND inside the TTL window. Past either bound it is
+// stale. Single-sourced so both callers agree on the exact TTL/retry rule:
+//   - processMessage: a stale awaiting lead stops intercepting the sender's
+//     DMs (so a stalled capture can't black-hole future messages), and
+//   - processComment: a re-comment on a stale awaiting lead re-opens capture
+//     from scratch, while an active one keeps its progress.
+function isAwaitingLeadActive(lead: {
+  state: string;
+  retryCount: number;
+  updatedAt: Date;
+}): boolean {
+  return (
+    lead.state === "AWAITING_EMAIL" &&
+    lead.retryCount < EMAIL_CAPTURE_MAX_RETRIES &&
+    Date.now() - lead.updatedAt.getTime() < EMAIL_CAPTURE_TTL_MS
+  );
+}
+
 function formatError(error: unknown): string {
   if (error instanceof MetaApiError) {
     return `Meta API Error ${error.code}: ${error.message}`;
@@ -688,46 +707,109 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     try {
       if (captureEmail) {
         // ── EMAIL CAPTURE (start) ──────────────────────────────────────────
-        // Open (or re-open) the lead FIRST, then send the prompt as the
-        // comment's one private reply. Order matters: the reply is a
-        // single-use resource per comment, so a failed lead upsert must not
-        // consume it and leave no lead to intercept the eventual email answer.
-        // A fresh comment re-opens capture — reset the state machine so a lead
-        // that stalled or was already delivered can start over: back to
-        // AWAITING_EMAIL, retryCount cleared, any stale email/capturedAt wiped.
-        await prisma.lead.upsert({
+        // Decide (and persist) the lead's next state BEFORE sending anything.
+        // Order matters: the comment's private reply is a single-use resource,
+        // so a failed DB write must not consume it and leave the state machine
+        // inconsistent (finding #9).
+        //
+        // A blanket `upsert.update` here is WRONG: it would reset
+        // state/retryCount/email/capturedAt on EVERY re-comment, clobbering a
+        // lead that already progressed — wiping a CAPTURED/DELIVERED lead's
+        // captured email back to AWAITING_EMAIL and desyncing the DB from what
+        // was actually delivered. Branch on the current state instead.
+        const existingLead = await prisma.lead.findUnique({
           where: {
             automationId_igUserId: {
               automationId: automation.id,
               igUserId: commenterId,
             },
           },
-          create: {
-            workspaceId: automation.workspaceId,
-            automationId: automation.id,
-            instagramAccountId: automation.instagramAccountId,
-            igUserId: commenterId,
-            igUsername: commenterName,
-            state: "AWAITING_EMAIL",
-          },
-          update: {
-            state: "AWAITING_EMAIL",
-            retryCount: 0,
-            email: null,
-            capturedAt: null,
-            igUsername: commenterName,
-          },
         });
-        const promptText = renderMessageWithoutLink({
-          message: automation.emailPromptMessage as string,
-          commenterName,
-        });
-        await sendPrivateReply(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          commentId,
-          promptText
-        );
+
+        if (
+          existingLead &&
+          (existingLead.state === "CAPTURED" ||
+            existingLead.state === "DELIVERED")
+        ) {
+          // Email already in (and possibly already delivered). Preserve
+          // email/state/capturedAt untouched and do NOT re-prompt. Best-effort
+          // re-deliver the link so a re-commenter still gets it: runLeadUnlock
+          // is the same idempotent/guarded path used elsewhere — its state
+          // transitions are keyed on state:CAPTURED, so a DELIVERED lead just
+          // re-sends the reveal without re-marking or re-sending the
+          // post-capture note. The workspace DM send was already reserved
+          // above, covering this one outbound message.
+          const followVerified = automation.requireFollow
+            ? (await getUserFollowStatus(accessToken, commenterId)) !== false
+            : true;
+          await runLeadUnlock(
+            accessToken,
+            automation,
+            commenterId,
+            commenterName ?? null,
+            followVerified,
+            "re-comment re-deliver"
+          );
+        } else if (!existingLead || !isAwaitingLeadActive(existingLead)) {
+          // No lead yet, OR a STALE awaiting lead (retry cap hit or past the
+          // TTL): (re)open capture from scratch — back to AWAITING_EMAIL,
+          // retryCount cleared, any stale email/capturedAt wiped — then prompt.
+          await prisma.lead.upsert({
+            where: {
+              automationId_igUserId: {
+                automationId: automation.id,
+                igUserId: commenterId,
+              },
+            },
+            create: {
+              workspaceId: automation.workspaceId,
+              automationId: automation.id,
+              instagramAccountId: automation.instagramAccountId,
+              igUserId: commenterId,
+              igUsername: commenterName,
+              state: "AWAITING_EMAIL",
+            },
+            update: {
+              state: "AWAITING_EMAIL",
+              retryCount: 0,
+              email: null,
+              capturedAt: null,
+              igUsername: commenterName,
+            },
+          });
+          await sendPrivateReply(
+            accessToken,
+            automation.instagramAccount.instagramId,
+            commentId,
+            renderMessageWithoutLink({
+              message: automation.emailPromptMessage as string,
+              commenterName,
+            })
+          );
+        } else {
+          // Still-active awaiting lead re-triggered: they re-commented before
+          // answering. Leave retryCount/email/capturedAt intact (don't punish
+          // progress); only refresh the username. Re-send the prompt so they
+          // get a fresh nudge.
+          await prisma.lead.update({
+            where: {
+              automationId_igUserId: {
+                automationId: automation.id,
+                igUserId: commenterId,
+              },
+            },
+            data: { igUsername: commenterName },
+          });
+          await sendPrivateReply(
+            accessToken,
+            automation.instagramAccount.instagramId,
+            commentId,
+            renderMessageWithoutLink({
+              message: automation.emailPromptMessage as string,
+              commenterName,
+            })
+          );
+        }
         // ── EMAIL CAPTURE (end) ────────────────────────────────────────────
       } else if (useOpeningDm) {
         const openingText = renderMessageWithTracking({
@@ -1175,10 +1257,7 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   // A stale/exhausted AWAITING_EMAIL lead falls through so it can never
   // black-hole the user's future DMs.
   const isCaptured = lead?.state === "CAPTURED";
-  const isActivelyAwaiting =
-    lead?.state === "AWAITING_EMAIL" &&
-    lead.retryCount < EMAIL_CAPTURE_MAX_RETRIES &&
-    Date.now() - lead.updatedAt.getTime() < EMAIL_CAPTURE_TTL_MS;
+  const isActivelyAwaiting = !!lead && isAwaitingLeadActive(lead);
 
   if (lead && (isCaptured || isActivelyAwaiting)) {
     const automation = lead.automation;
@@ -1230,6 +1309,18 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
     // Recovery: email already captured but the link never reached them (the
     // reveal send failed, or they DMed again instead of tapping the follow
     // button). Re-run the unlock; do NOT treat this message as an email.
+    //
+    // ACCEPTED TRADE-OFF (send-before-claim): deliverUnlock sends the reveal
+    // BEFORE finishUnlockDelivery flips CAPTURED → DELIVERED, so two
+    // near-simultaneous DMs from the same sender can each pass the CAPTURED
+    // gate and double-*send* the reveal. This is deliberate: claiming
+    // (flipping state) before sending would reintroduce the lost-lead hole —
+    // a claim followed by a failed send would strand the link with the lead
+    // marked delivered. We prefer a delivery guarantee over dedup. The blast
+    // radius is contained: the state flip and the one-time post-capture note
+    // are single-fire (guarded updateMany on state:CAPTURED), and each send
+    // reserves its own workspace-DM quota, so billing stays correct. The only
+    // artifact is a rare, harmless duplicate reveal message.
     if (isCaptured) {
       await deliverUnlock("email recovery");
       return;
