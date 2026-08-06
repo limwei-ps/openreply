@@ -85,3 +85,60 @@ export function instagramShortcode(value: string): string | null {
   const match = value.match(/instagram\.com\/(?:reels?|p|tv)\/([A-Za-z0-9_-]+)/i);
   return match ? match[1] : null;
 }
+
+/**
+ * Serialize flat row objects into CSV text (RFC 4180 quoting) for exports
+ * like the leads CSV download.
+ *
+ * The header is the union of keys across all rows, in first-seen order,
+ * unless `columns` pins the header and column order explicitly (useful when
+ * rows may have missing keys, or `rows` is empty but a header is still
+ * wanted). A field is wrapped in double quotes — with embedded quotes
+ * escaped as `""` — only if it contains a comma, double quote, or newline.
+ * Lines are joined with `\n` (no CRLF, no trailing newline).
+ *
+ * With no `columns` override, an empty `rows` array returns `""` — there is
+ * no header to infer without at least one row or an explicit column list.
+ */
+export function toCsv(
+  rows: Record<string, unknown>[],
+  columns?: string[]
+): string {
+  const headers = columns ?? unionKeys(rows);
+  if (headers.length === 0) return "";
+
+  const lines = [headers.map(escapeCsvField).join(",")];
+  for (const row of rows) {
+    lines.push(
+      headers
+        .map((header) => escapeCsvField(formatCsvCell(row[header])))
+        .join(",")
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function unionKeys(rows: Record<string, unknown>[]): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const row of rows) {
+    for (const key of Object.keys(row)) {
+      if (!seen.has(key)) {
+        seen.add(key);
+        keys.push(key);
+      }
+    }
+  }
+  return keys;
+}
+
+function formatCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+function escapeCsvField(field: string): string {
+  return /["\n,]/.test(field) ? `"${field.replace(/"/g, '""')}"` : field;
+}

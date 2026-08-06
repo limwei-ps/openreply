@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseCsv, instagramShortcode } from "../lib/utils/csv";
+import { parseCsv, instagramShortcode, toCsv } from "../lib/utils/csv";
 
 describe("parseCsv", () => {
   it("parses a simple file keyed by lowercased headers", () => {
@@ -44,5 +44,57 @@ describe("instagramShortcode", () => {
   it("returns null for non-post values", () => {
     expect(instagramShortcode("12345")).toBeNull();
     expect(instagramShortcode("https://example.com/foo")).toBeNull();
+  });
+});
+
+describe("toCsv", () => {
+  it("builds a header from the union of keys and serializes rows", () => {
+    const csv = toCsv([
+      { name: "Alice", age: 30 },
+      { name: "Bob", age: 25 },
+    ]);
+    expect(csv).toBe("name,age\nAlice,30\nBob,25");
+  });
+
+  it("uses an explicit column list for header and order, filling missing keys blank", () => {
+    const csv = toCsv([{ b: "2", a: "1" }, { a: "3" }], ["a", "b"]);
+    expect(csv).toBe("a,b\n1,2\n3,");
+  });
+
+  it("quotes fields containing a comma", () => {
+    expect(toCsv([{ keywords: "LINK,SHOP,BUY" }])).toBe(
+      'keywords\n"LINK,SHOP,BUY"'
+    );
+  });
+
+  it("quotes and escapes fields containing double quotes", () => {
+    expect(toCsv([{ note: 'Say "hi"' }])).toBe('note\n"Say ""hi"""');
+  });
+
+  it("quotes fields containing a newline", () => {
+    expect(toCsv([{ note: "line1\nline2" }])).toBe('note\n"line1\nline2"');
+  });
+
+  it("does not quote fields without commas, quotes, or newlines", () => {
+    expect(toCsv([{ email: "foo@bar.com" }])).toBe("email\nfoo@bar.com");
+  });
+
+  it("renders null and undefined cells as empty fields", () => {
+    expect(toCsv([{ a: null, b: undefined }])).toBe("a,b\n,");
+  });
+
+  it("formats Date cells as ISO strings", () => {
+    const date = new Date("2026-01-15T10:00:00.000Z");
+    expect(toCsv([{ createdAt: date }])).toBe(
+      "createdAt\n2026-01-15T10:00:00.000Z"
+    );
+  });
+
+  it("returns an empty string for an empty array with no column list", () => {
+    expect(toCsv([])).toBe("");
+  });
+
+  it("returns a header-only row for an empty array with an explicit column list", () => {
+    expect(toCsv([], ["a", "b"])).toBe("a,b");
   });
 });
