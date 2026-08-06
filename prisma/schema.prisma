@@ -80,6 +80,7 @@ model Workspace {
   instagramAccounts InstagramAccount[]
   automations       Automation[]
   dmLogs            DmLog[]
+  leads             Lead[]
   trackedLinks      TrackedLink[]
   linkClicks        LinkClick[]
   webhookEvents     WebhookEvent[]
@@ -139,6 +140,7 @@ model InstagramAccount {
   workspace   Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   automations Automation[]
   dmLogs      DmLog[]
+  leads       Lead[]
   linkClicks  LinkClick[]
   followerSnapshots FollowerSnapshot[]
 
@@ -195,6 +197,10 @@ model Automation {
   // Minutes to wait after the link is delivered before sending the follow-up.
   // 0 sends it right away.
   followUpDelayMinutes Int @default(0)
+  captureEmailEnabled Boolean @default(false)
+  emailPromptMessage  String?
+  emailInvalidMessage String?
+  postCaptureMessage  String?
   publicReplyEnabled Boolean @default(false)
   publicReplyMessage String?
   publicReplyMessages String[] @default([])
@@ -209,6 +215,7 @@ model Automation {
   workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
   dmLogs           DmLog[]
+  leads            Lead[]
   trackedLinks     TrackedLink[]
   linkClicks       LinkClick[]
 
@@ -251,6 +258,35 @@ model DmLog {
   @@index([automationId])
   @@index([instagramAccountId])
   @@index([status])
+}
+
+// In-DM email capture: tracks the state of collecting an email address from a
+// commenter over the course of a DM conversation. igUserId is the
+// Instagram-scoped user id for that conversation — the same identity as
+// DmLog.commenterId — so a Lead is the per-conversation capture state, one
+// row per (automation, igUserId).
+model Lead {
+  id                 String    @id @default(cuid())
+  workspaceId        String
+  automationId       String
+  instagramAccountId String
+
+  igUserId   String
+  igUsername String?
+  email      String?
+  state      LeadState @default(AWAITING_EMAIL)
+  retryCount Int       @default(0)
+  capturedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  automation       Automation       @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([automationId, igUserId])
+  @@index([workspaceId])
 }
 
 // Every comment the system has seen, from either the webhook or the polling
@@ -366,6 +402,12 @@ enum DmStatus {
   SKIPPED_RATE_LIMIT
   SKIPPED_PLAN_LIMIT
   SKIPPED_NO_MATCH
+}
+
+enum LeadState {
+  AWAITING_EMAIL
+  CAPTURED
+  DELIVERED
 }
 
 enum WebhookStatus {
