@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/client";
 import { getDMQueue, getRedisConnection } from "@/lib/queue/client";
 import { getWorkerHealth } from "@/lib/ops/worker-health";
@@ -56,7 +56,22 @@ async function checkQueue(): Promise<HealthCheck & { counts?: unknown }> {
   }
 }
 
-export async function GET() {
+// Full readiness (DB + Redis + queue + worker checks, with detail) requires a
+// bearer token so an anonymous caller can't amplify backend load or read
+// internal infra status. Point an uptime monitor at it with the token set.
+function isAuthorizedHealthCheck(request: NextRequest): boolean {
+  const configured = process.env.HEALTH_TOKEN ?? process.env.CRON_SECRET;
+  if (!configured) return false;
+  return request.headers.get("authorization") === `Bearer ${configured}`;
+}
+
+export async function GET(request: NextRequest) {
+  // Public liveness: confirm the process is up without touching the DB, Redis,
+  // or queue and without leaking any infra detail. Full readiness is gated.
+  if (!isAuthorizedHealthCheck(request)) {
+    return NextResponse.json({ status: "ok" }, { status: 200 });
+  }
+
   const [database, redis, queue, worker] = await Promise.all([
     checkDatabase(),
     checkRedis(),

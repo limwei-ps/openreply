@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/client";
 import { getRequestIp, hashClickIp } from "@/lib/tracking/server";
+import { shouldRecordClick } from "@/lib/tracking/click-throttle";
 
 type RedirectRouteProps = {
   params: Promise<{ slug: string }>;
@@ -27,17 +28,23 @@ export async function GET(request: NextRequest, { params }: RedirectRouteProps) 
     return NextResponse.redirect(new URL("/", request.url), { status: 302 });
   }
 
-  await prisma.linkClick.create({
-    data: {
-      workspaceId: trackedLink.workspaceId,
-      automationId: trackedLink.automationId,
-      instagramAccountId: trackedLink.automation.instagramAccountId,
-      trackedLinkId: trackedLink.id,
-      ipHash: hashClickIp(getRequestIp(request)),
-      userAgent: request.headers.get("user-agent"),
-      referrer: request.headers.get("referer"),
-    },
-  });
+  // Record the click, but throttle per (link, IP) so an anonymous flood of this
+  // public URL can't grow the LinkClick table without bound or inflate the
+  // campaign's click count. The redirect below always happens regardless.
+  const ipHash = hashClickIp(getRequestIp(request));
+  if (await shouldRecordClick(trackedLink.id, ipHash)) {
+    await prisma.linkClick.create({
+      data: {
+        workspaceId: trackedLink.workspaceId,
+        automationId: trackedLink.automationId,
+        instagramAccountId: trackedLink.automation.instagramAccountId,
+        trackedLinkId: trackedLink.id,
+        ipHash,
+        userAgent: request.headers.get("user-agent"),
+        referrer: request.headers.get("referer"),
+      },
+    });
+  }
 
   return NextResponse.redirect(trackedLink.destinationUrl, { status: 302 });
 }

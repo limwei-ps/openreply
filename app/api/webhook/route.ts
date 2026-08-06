@@ -13,6 +13,15 @@ import { Prisma } from "@/app/generated/prisma/client";
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
 
+// Throttle the OperationalEvent write on signature failure. The POST endpoint is
+// public, so an anonymous flood of bad-signature requests would otherwise insert
+// one row per request (unbounded DB growth / denial-of-wallet). Recording at
+// most once per interval per process still surfaces a real misconfiguration
+// (which persists and so gets logged within the window) without letting the
+// table be grown at will.
+const SIGNATURE_FAILURE_LOG_INTERVAL_MS = 5 * 60 * 1000;
+let lastSignatureFailureLoggedAt = 0;
+
 export async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams;
   const mode = searchParams.get("hub.mode");
@@ -35,22 +44,27 @@ export async function POST(request: NextRequest) {
 
   if (!verifyWebhookSignature(rawBody, signature)) {
     // Record the attempt so a signature mismatch is visible rather than a
-    // silent 401. This is the common symptom of FACEBOOK_APP_SECRET being
-    // set to the wrong app's secret for the webhook's signing key.
-    await prisma.operationalEvent
-      .create({
-        data: {
-          source: "SYSTEM",
-          level: "WARNING",
-          message: "Webhook signature verification failed",
-          payload: {
-            hadSignatureHeader: Boolean(signature),
-            bodyLength: rawBody.length,
-            bodyPreview: rawBody.slice(0, 200),
+    // silent 401 (the common symptom of FACEBOOK_APP_SECRET being set to the
+    // wrong app's secret). Throttled per process so an anonymous flood can't
+    // grow OperationalEvent without bound — see SIGNATURE_FAILURE_LOG_INTERVAL_MS.
+    const now = Date.now();
+    if (now - lastSignatureFailureLoggedAt >= SIGNATURE_FAILURE_LOG_INTERVAL_MS) {
+      lastSignatureFailureLoggedAt = now;
+      await prisma.operationalEvent
+        .create({
+          data: {
+            source: "SYSTEM",
+            level: "WARNING",
+            message: "Webhook signature verification failed",
+            payload: {
+              hadSignatureHeader: Boolean(signature),
+              bodyLength: rawBody.length,
+              bodyPreview: rawBody.slice(0, 200),
+            },
           },
-        },
-      })
-      .catch(() => {});
+        })
+        .catch(() => {});
+    }
     return NextResponse.json(
       { success: false, error: "Invalid signature" },
       { status: 401 }

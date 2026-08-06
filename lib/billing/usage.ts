@@ -2,11 +2,24 @@ import { prisma } from "@/lib/db/client";
 import type { Prisma } from "@/app/generated/prisma/client";
 
 // Self-hosted build: usage is still counted per month so the dashboard can
-// report volume, but no cap is enforced. Meta's own rate limits apply instead.
-// Must stay within PostgreSQL int4 range, since dmsSentThisPeriod is an Int
-// column and this value is used in a `less-than` comparison against it. Two
-// billion DMs/month is effectively unlimited without overflowing the column.
-const MONTHLY_DM_LIMIT = 2_000_000_000;
+// report volume. By default no cap is enforced (Meta's own rate limits apply),
+// but an operator can set MONTHLY_DM_LIMIT to a real number to cap outbound DMs
+// per workspace per month — a denial-of-wallet backstop for the anonymously
+// reachable capture/recovery send paths. Must stay within PostgreSQL int4
+// range, since dmsSentThisPeriod is an Int column compared with `<`; two billion
+// DMs/month is effectively unlimited without overflowing the column, and any
+// configured value is clamped to that ceiling.
+const DEFAULT_MONTHLY_DM_LIMIT = 2_000_000_000;
+
+function resolveMonthlyDmLimit(): number {
+  const raw = process.env.MONTHLY_DM_LIMIT;
+  if (!raw) return DEFAULT_MONTHLY_DM_LIMIT;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MONTHLY_DM_LIMIT;
+  return Math.min(parsed, DEFAULT_MONTHLY_DM_LIMIT);
+}
+
+const MONTHLY_DM_LIMIT = resolveMonthlyDmLimit();
 
 function getMonthStart(date = new Date()): Date {
   return new Date(date.getFullYear(), date.getMonth(), 1);
