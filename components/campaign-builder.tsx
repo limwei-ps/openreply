@@ -42,6 +42,10 @@ interface LoadedCampaign {
   openingDmMessage: string | null;
   openingDmButtonLabel: string | null;
   linkButtonLabel: string | null;
+  captureEmailEnabled: boolean;
+  emailPromptMessage: string | null;
+  emailInvalidMessage: string | null;
+  postCaptureMessage: string | null;
   requireFollow: boolean;
   followPromptMessage: string | null;
   followPromptButtonLabel: string | null;
@@ -173,6 +177,10 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
   const [secondLinkOpen, setSecondLinkOpen] = useState(false);
   const [secondaryDestinationUrl, setSecondaryDestinationUrl] = useState("");
   const [secondaryButtonLabel, setSecondaryButtonLabel] = useState("Open link");
+  const [captureEmailEnabled, setCaptureEmailEnabled] = useState(false);
+  const [emailPromptMessage, setEmailPromptMessage] = useState("");
+  const [emailInvalidMessage, setEmailInvalidMessage] = useState("");
+  const [postCaptureMessage, setPostCaptureMessage] = useState("");
   const [requireFollow, setRequireFollow] = useState(false);
   const [followPromptMessage, setFollowPromptMessage] = useState("");
   const [followPromptButtonLabel, setFollowPromptButtonLabel] =
@@ -280,6 +288,10 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         setSecondaryDestinationUrl(secondLink?.destinationUrl ?? "");
         setSecondaryButtonLabel(secondLink?.label ?? "Open link");
         setSecondLinkOpen(Boolean(secondLink?.destinationUrl));
+        setCaptureEmailEnabled(c.captureEmailEnabled ?? false);
+        setEmailPromptMessage(c.emailPromptMessage ?? "");
+        setEmailInvalidMessage(c.emailInvalidMessage ?? "");
+        setPostCaptureMessage(c.postCaptureMessage ?? "");
         setRequireFollow(c.requireFollow ?? false);
         setFollowPromptMessage(c.followPromptMessage ?? "");
         setFollowPromptButtonLabel(
@@ -394,6 +406,8 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
     if (!dmMessage.trim()) return setError("Add the DM with the link.");
     if (openingDmEnabled && (!openingDmMessage.trim() || !openingDmButtonLabel.trim()))
       return setError("Your opening DM needs a message and a button label.");
+    if (captureEmailEnabled && !emailPromptMessage.trim())
+      return setError("Email capture needs a prompt message.");
 
     setSaving(true);
 
@@ -411,6 +425,10 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
       openingDmEnabled,
       openingDmMessage: openingDmEnabled ? openingDmMessage : null,
       openingDmButtonLabel: openingDmEnabled ? openingDmButtonLabel : null,
+      captureEmailEnabled,
+      emailPromptMessage: captureEmailEnabled ? emailPromptMessage.trim() : "",
+      emailInvalidMessage: captureEmailEnabled ? emailInvalidMessage.trim() : "",
+      postCaptureMessage: captureEmailEnabled ? postCaptureMessage.trim() : "",
       publicReplyEnabled,
       publicReplyMessages: publicReplyEnabled
         ? publicReplyMessages.map((m) => m.trim()).filter(Boolean)
@@ -828,6 +846,62 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
           <div className="mt-3 rounded-lg border border-border p-3">
             <div className="flex items-center justify-between">
               <span className="text-sm text-foreground">
+                Capture email in the DM (ask for email + follow before
+                sending the link)
+              </span>
+              <Toggle
+                on={captureEmailEnabled}
+                onToggle={() => setCaptureEmailEnabled(!captureEmailEnabled)}
+              />
+            </div>
+            {captureEmailEnabled && (
+              <div className="mt-3 space-y-3">
+                <div className="space-y-1">
+                  <textarea
+                    value={emailPromptMessage}
+                    onChange={(e) => setEmailPromptMessage(e.target.value)}
+                    placeholder="Drop your email below and I'll send the link right over!"
+                    rows={3}
+                    className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none resize-none"
+                    maxLength={1000}
+                  />
+                  <p className="text-xs text-muted">
+                    Sent first, asking them for their email. Required.
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <textarea
+                    value={emailInvalidMessage}
+                    onChange={(e) => setEmailInvalidMessage(e.target.value)}
+                    placeholder="hmm, that doesn't look like an email — mind sending just the address again?"
+                    rows={2}
+                    className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none resize-none"
+                    maxLength={1000}
+                  />
+                  <p className="text-xs text-muted">
+                    Sent back if what they reply with isn&apos;t a valid
+                    email.
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <textarea
+                    value={postCaptureMessage}
+                    onChange={(e) => setPostCaptureMessage(e.target.value)}
+                    placeholder="Btw just wanted to say thanks, hope it helps! 🙌"
+                    rows={2}
+                    className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground placeholder:text-zinc-500 focus:border-accent/40 focus:outline-none resize-none"
+                    maxLength={1000}
+                  />
+                  <p className="text-xs text-muted">
+                    Sent right after the link DM goes out.
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="mt-3 rounded-lg border border-border p-3">
+            <div className="flex items-center justify-between">
+              <span className="text-sm text-foreground">
                 a follow requirement first
               </span>
               <Toggle
@@ -997,6 +1071,8 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
             openingDmEnabled={openingDmEnabled}
             openingDmMessage={openingDmMessage}
             openingDmButtonLabel={openingDmButtonLabel}
+            captureEmailEnabled={captureEmailEnabled}
+            emailPromptMessage={emailPromptMessage}
             revealMessage={dmMessage}
             hasLink={Boolean(trackedDestinationUrl.trim())}
             linkButtonLabel={linkButtonLabel || "Open link"}

@@ -28,6 +28,8 @@ interface CampaignPreviewProps {
   openingDmEnabled: boolean;
   openingDmMessage: string;
   openingDmButtonLabel: string;
+  captureEmailEnabled: boolean;
+  emailPromptMessage: string;
   revealMessage: string;
   hasLink: boolean;
   linkButtonLabel: string;
@@ -43,6 +45,7 @@ interface CampaignPreviewProps {
 }
 
 const SAMPLE_USER = "username";
+const SAMPLE_EMAIL = "you@email.com";
 
 /* ----------------------------- icons ----------------------------- */
 
@@ -309,6 +312,8 @@ function DmScreen({
   openingDmEnabled,
   openingDmMessage,
   openingDmButtonLabel,
+  captureEmailEnabled,
+  emailPromptMessage,
   revealMessage,
   hasLink,
   linkButtonLabel,
@@ -328,6 +333,8 @@ function DmScreen({
   openingDmEnabled: boolean;
   openingDmMessage: string;
   openingDmButtonLabel: string;
+  captureEmailEnabled: boolean;
+  emailPromptMessage: string;
   revealMessage: string;
   hasLink: boolean;
   linkButtonLabel: string;
@@ -378,6 +385,24 @@ function DmScreen({
             <div className="flex justify-end">
               <div className="rounded-2xl rounded-br-md bg-accent px-3 py-2 text-sm">
                 {openingDmButtonLabel || "Button label"}
+              </div>
+            </div>
+          </>
+        )}
+        {captureEmailEnabled && (
+          <>
+            <div className="flex items-end gap-2">
+              <Avatar url={avatarUrl} size={24} />
+              <div className="max-w-[80%] overflow-hidden rounded-2xl rounded-bl-md bg-zinc-800">
+                <p className="whitespace-pre-wrap px-3 py-2 text-sm">
+                  {emailPromptMessage ||
+                    "Drop your email below and I'll send the link right over!"}
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <div className="rounded-2xl rounded-br-md bg-accent px-3 py-2 text-sm">
+                {SAMPLE_EMAIL}
               </div>
             </div>
           </>
@@ -515,6 +540,8 @@ export default function CampaignPreview(props: CampaignPreviewProps) {
             openingDmEnabled={props.openingDmEnabled}
             openingDmMessage={props.openingDmMessage}
             openingDmButtonLabel={props.openingDmButtonLabel}
+            captureEmailEnabled={props.captureEmailEnabled}
+            emailPromptMessage={props.emailPromptMessage}
             revealMessage={props.revealMessage}
             hasLink={props.hasLink}
             linkButtonLabel={props.linkButtonLabel}
@@ -537,6 +564,8 @@ export default function CampaignPreview(props: CampaignPreviewProps) {
             openingDmEnabled={false}
             openingDmMessage=""
             openingDmButtonLabel=""
+            captureEmailEnabled={props.captureEmailEnabled}
+            emailPromptMessage={props.emailPromptMessage}
             revealMessage={props.revealMessage}
             hasLink={props.hasLink}
             linkButtonLabel={props.linkButtonLabel}

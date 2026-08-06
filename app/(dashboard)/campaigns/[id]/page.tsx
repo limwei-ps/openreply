@@ -28,6 +28,10 @@ interface Campaign {
   openingDmMessage: string | null;
   openingDmButtonLabel: string | null;
   linkButtonLabel: string | null;
+  captureEmailEnabled: boolean;
+  emailPromptMessage: string | null;
+  emailInvalidMessage: string | null;
+  postCaptureMessage: string | null;
   requireFollow: boolean;
   followPromptMessage: string | null;
   followPromptButtonLabel: string | null;
@@ -352,6 +356,8 @@ export default function CampaignDetailPage() {
             openingDmEnabled={campaign.openingDmEnabled}
             openingDmMessage={campaign.openingDmMessage ?? ""}
             openingDmButtonLabel={campaign.openingDmButtonLabel ?? ""}
+            captureEmailEnabled={campaign.captureEmailEnabled}
+            emailPromptMessage={campaign.emailPromptMessage ?? ""}
             revealMessage={campaign.dmMessage}
             hasLink={hasLink}
             linkButtonLabel={campaign.linkButtonLabel ?? "Open link"}
